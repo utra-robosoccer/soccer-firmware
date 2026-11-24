@@ -43,3 +43,6 @@ configs/active
 firmware/common/include/motor_user_config.h
 firmware/common/include/master_config.h
 host/master_link/motor_config_gen.py
+
+# Personal, never-committed space for each contributor (notes, lessons, scratch).
+.local/
