@@ -42,6 +42,66 @@ def _pct(sorted_vals, p):
     return sorted_vals[k]
 
 
+# After the request is dropped, how long to wait for the slaves to leave
+# RESETTING. While the request is held, a slave that is not clean re-runs
+# rounds back to back, so the drop can arrive just after a round started; the
+# slave only reads it when that round ends. From the slave firmware's delays a
+# round takes ~0.9 s nominal and at most ~1.3 s (252 paced Type-0 probes at
+# HAL_Delay(2) ≈ 0.76 s, up to 3 × 100 ms zero_sta windows, up to 3 × 5 ms
+# version windows per motor). 3 s covers that with margin.
+RESET_SETTLE_TIMEOUT_S = 3.0
+
+
+def reset_slaves(link, slaves, timeout=30.0):
+    """Hold SLAVE_REQ_RESET on `slaves` (motors all STOP) until each has finished
+    a round and every motor reads DISABLED with no RS fault bits, then drop it and
+    wait for the slaves to leave RESETTING. Returns (ok, {slave: state name});
+    ok = clean motors and every slave READY.
+
+    A round BLOCKS the slave (fault clear, id sweep, zero_sta and version reads:
+    ~0.9 s). Just before it, the slave stages a RESETTING frame showing the
+    motors as they were; it stages nothing else until the round ends, so the
+    master keeps relaying that stale frame. Judging "clean" on it drops the
+    request mid-round whenever the motors were already clean, and the slave is
+    still RESETTING when READY is checked. That frame's time_slave_us (the slave's
+    stamp of the SPI exchange it answers) is frozen for the same reason, so the
+    round is over once the stamp moves while the slave is still RESETTING.
+    """
+    deadline = time.monotonic() + timeout
+    first_stamp = {}   # slave -> time_slave_us of the first RESETTING frame seen
+    clean = False
+    while time.monotonic() < deadline:
+        link.send_robot_cmd([], reset_slaves=slaves)
+        time.sleep(0.05)
+        st = link.latest_state()
+        done = set()
+        for sid, sl in st.slaves.items():
+            if sl["state"] == P.SLAVE_RESETTING:
+                first_stamp.setdefault(sid, sl["time_slave_us"])
+                if sl["time_slave_us"] != first_stamp[sid]:
+                    done.add(sid)
+        if done >= slaves:
+            dirty = [k for k, m in st.motors.items() if k[0] in slaves and
+                     (m.state != P.MOTOR_DISABLED or m.rs_fault_bits)]
+            if not dirty:
+                clean = True
+                break
+    # Drop the request (plain all-STOP) and wait for the slaves to leave RESETTING.
+    settle_deadline = time.monotonic() + RESET_SETTLE_TIMEOUT_S
+    while True:
+        link.send_robot_cmd([])
+        time.sleep(0.05)
+        st = link.latest_state()
+        states = {sid: sl["state"] for sid, sl in st.slaves.items() if sid in slaves}
+        if (P.SLAVE_RESETTING not in states.values()
+                or time.monotonic() >= settle_deadline):
+            break
+    ready = (len(states) == len(slaves)
+             and all(s == P.SLAVE_READY for s in states.values()))
+    return clean and ready, {sid: P.SLAVE_STATE_NAMES.get(s, s)
+                             for sid, s in states.items()}
+
+
 def main(argv=None):
     # Pre-parse --policy so we register only the SELECTED policy's args — different sine
     # policies reuse flag names (bench_sine and legs_sine both use --amp/--freq/…), which
@@ -127,42 +187,17 @@ def main(argv=None):
                  f"Regenerate the host config or reflash the master; refusing to run so "
                  f"the policy is not driven at the wrong rate.")
 
-    # Explicit recovery (--reset-slaves): assert SLAVE_REQ_RESET on every slave
-    # (motors all STOP) until each one has entered RESETTING and settled clean,
-    # then drop the request and confirm it left RESETTING. Each slave round
-    # BLOCKS the slave for seconds (clear + re-sweep + verify) — this is the
-    # only way out of a latched MOTOR_FAULT / MOTOR_ABSENT, and it is never
-    # done automatically: stop and investigate, then reset deliberately.
+    # Explicit recovery (--reset-slaves) — the only way out of a latched
+    # MOTOR_FAULT / MOTOR_ABSENT, and never done automatically: stop and
+    # investigate, then reset deliberately. See reset_slaves().
     if args.reset_slaves:
         all_slaves = set(range(mc.N_SLAVES))
         print(f"resetting slave(s) {sorted(all_slaves)} (blocking re-sweep)…")
         link.log_event("reset_slaves:start")
-        deadline = time.monotonic() + 30.0
-        seen_resetting = set()
-        ok = False
-        while time.monotonic() < deadline:
-            link.send_robot_cmd([], reset_slaves=all_slaves)
-            time.sleep(0.05)
-            st = link.latest_state()
-            for sid, sl in st.slaves.items():
-                if sl["state"] == P.SLAVE_RESETTING:
-                    seen_resetting.add(sid)
-            if seen_resetting >= all_slaves:
-                dirty = [k for k, m in st.motors.items()
-                         if m.state not in (P.MOTOR_DISABLED,) or m.rs_fault_bits]
-                if not dirty:
-                    ok = True
-                    break
-        # Drop the request (plain all-STOP) and let the slaves settle.
-        for _ in range(10):
-            link.send_robot_cmd([])
-            time.sleep(0.05)
-        st = link.latest_state()
-        states = {sid: P.SLAVE_STATE_NAMES.get(sl["state"], sl["state"])
-                  for sid, sl in st.slaves.items()}
+        ok, states = reset_slaves(link, all_slaves)
         link.log_event(f"reset_slaves:done:{states}")
         print(f"reset done; slave states: {states}")
-        if not ok or any(sl["state"] != P.SLAVE_READY for sl in st.slaves.values()):
+        if not ok:
             link.close()
             sys.exit("slave reset did not reach READY with clean motors — "
                      "check the bus/motors (boot_result in telemetry) and retry.")
