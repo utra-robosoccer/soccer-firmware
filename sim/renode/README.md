@@ -3,9 +3,9 @@
 Runs the production master and slave firmware in [Renode](https://renode.io), with emulated
 RobStride motors on each slave's CAN bus. You get the robot's real host link without any
 hardware: drive it by hand (`jetson.py`), check it automatically (`test_sim.py`), or point a host
-program such as soccer-software's transport at it (`robosim.py serve`).
+program such as `host/apps/run_policy.py` at it (`robosim.py serve`).
 
-> **Behaviour, never timing.** Renode time is virtual: the emulated robot runs 3–5x slower than
+> **Behaviour, never timing.** Renode time is virtual: the emulated robot runs 5–8x slower than
 > wall time and nothing in it is cycle-accurate. Use it for protocol, state machines, counters and
 > fault reactions. Do not use it for latency, deadlines or jitter. ADR-007 says the same of any
 > simulation.
@@ -17,10 +17,10 @@ sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi make python3-yaml
 # Renode 1.17+, portable build in ~/tools/renode (or set RENODE=/path/to/renode)
 
 cd sim/renode
-python3 robosim.py build --setup 1s_1m   # master.elf + one slaveN.elf per slave, ~30 s
-python3 jetson.py --setup 1s_1m          # be the Jetson by hand: boot, cmd ENABLE, step, motor ...
-python3 test_sim.py --setup 1s_1m        # scenario tests (every built setup if --setup is omitted)
-python3 robosim.py serve --setup 1s_1m   # run free; host link on /tmp/robosoccer-master
+python3 robosim.py build --setup 1s_5m   # master.elf + one slaveN.elf per slave, ~30 s
+python3 jetson.py --setup 1s_5m          # be the Jetson by hand: boot, cmd ENABLE, step, motor ...
+python3 test_sim.py --setup 1s_5m        # scenario tests (every built setup if --setup is omitted)
+python3 robosim.py serve --setup 1s_5m   # run free; host link on /tmp/robosoccer-master
 ```
 
 `--setup` picks `configs/<setup>/`, the same switch the firmware build uses. Without it,
@@ -47,8 +47,8 @@ can freeze the robot between your commands.
 You can do everything `robosim.py` does by hand:
 
 ```bash
-python3 robosim.py resc --setup 1s_1m           # writes run/1s_1m/robot.resc (+ .repl files)
-~/tools/renode/renode run/1s_1m/robot.resc      # opens the monitor with the robot loaded
+python3 robosim.py resc --setup 1s_5m           # writes run/1s_5m/robot.resc (+ .repl files)
+~/tools/renode/renode run/1s_5m/robot.resc      # opens the monitor with the robot loaded
 (master) start                                  # or: emulation RunFor "00:00:04"
 (master) mach set "slave0"
 (slave0) sysbus.motor1 Status                   # an emulated motor's ground truth
@@ -59,7 +59,7 @@ How the files fit together:
 ```mermaid
 flowchart LR
     cfg["configs/{setup}/*.yaml<br/>(slaves, motors, models)"] --> robosim["robosim.py"]
-    gen["scripts/gen_motor_config.py<br/>(motor_config.h per slave,<br/>system_config.h)"] --> make
+    gen["scripts/gen_motor_config.py<br/>(motor_user_config.h per slave,<br/>master_config.h)"] --> make
     robosim -- "build" --> gen
     robosim -- "build" --> make["Makefile<br/>(arm-none-eabi-gcc -O2)"]
     make --> elf["build/{setup}/<br/>master.elf, slaveN.elf"]
@@ -81,7 +81,7 @@ One Renode **machine** per MCU, wired the way the real boards are:
 flowchart LR
     subgraph host["host side (Python, outside Renode)"]
         J["jetson.py / test_sim.py"]
-        S["soccer-software<br/>(opens /tmp/robosoccer-master)"]
+        S["a host program<br/>(opens /tmp/robosoccer-master)"]
     end
     subgraph renode["Renode"]
         HL["HostLink.cs<br/>(byte buffer, stepped)"]
@@ -118,16 +118,22 @@ flowchart LR
 
 Everything under `firmware/*/Core` and the ST HAL is compiled unmodified, with the CubeIDE Debug
 flags (`-O2 -g3 -fno-strict-aliasing`). That includes `usb_link.c` (rings, frame scanner),
-`master_app.c`, `spi_link.c`, `slave_spi.c` (ping-pong buffers, TIM3 late-arm, resync), the
-motor runtime, the state machines and the protocol. Renode cannot model four things, so they are
-substituted:
+`master_app.c` (host mailbox, host-death watchdog, robot state), `spi_link.c`, `slave_spi.c`
+(ping-pong buffers, TIM3 late-arm, resync, the dead-link backstop), `can_link.c` / `can_rx.c`,
+the motor runtime with its boot checks (CAN-id sweep, `zero_sta`, firmware version) and slave
+reset, the state machines and `protocol_wire.h`. The slave's µs clock is the stock 32-bit TIM2.
+Renode cannot model four things, so they are substituted:
 
 | Seam | Why | Substitute | Not exercised |
 |---|---|---|---|
 | Master USB CDC | Renode has no USB device model | `shim/master_host_uart.c` replaces the ST USB stack and `usbd_cdc_if.c`, carrying the same bytes on USART2, unpaced (a frame lands at once) | USB enumeration, 64-byte packets, ZLPs, endpoint timing |
-| Slave SPI DMA | Renode's STM32 SPI is master-only and no peripheral DMA is wired | `shim/slave_spi_dma.c` replaces only `HAL_SPI_TransmitReceive_DMA` / `HAL_SPI_Abort_IT`; `peripherals/SpiSlaveBridge.cs` plays the wire | Byte-level SPI timing, overrun/underrun |
+| Slave SPI DMA | Renode's STM32 SPI is master-only and no peripheral DMA is wired | `shim/slave_spi_dma.c` replaces only `HAL_SPI_TransmitReceive_DMA` / `HAL_SPI_Abort_IT`; `peripherals/SpiSlaveBridge.cs` plays the wire and keeps the RX stream's NDTR | Byte-level SPI timing, overrun/underrun |
 | Slave DWT cycle counter | The stock platform has none | `peripherals/CortexMDwt.cs` (CYCCNT from virtual time) | – |
 | Motors | They are not MCUs | `peripherals/RobStrideMotor.cs`, at protocol level | Electrical, thermal and gearbox behaviour |
+
+One part is simply absent: the master's BMI088 IMU on I2C1. Renode 1.17 has no model of it, so
+`BMI088_Init` fails at boot, every telemetry frame carries `imu.flags = 0` (no `INIT_OK`), and
+`ImuService_Poll` returns at once. The IMU data path and the blocking 400 kHz read are not exercised.
 
 ### One SPI exchange through the bridge
 
@@ -141,25 +147,26 @@ sequenceDiagram
     participant BR as SpiSlaveBridge
     participant SR as slave RAM (shim globals)
     participant SF as slave0.elf (slave_spi.c)
-    SF->>SR: HAL_SPI_TransmitReceive_DMA(tx, rx, 126)<br/>shim stores tx/rx/len, armed = 1
+    SF->>SR: HAL_SPI_TransmitReceive_DMA(tx, rx, 138)<br/>shim stores tx/rx/len, NDTR = 138, armed = 1
     MF->>BR: CS0 low (PC9)
-    BR->>SR: armed? copy the 126-byte TX buffer
+    BR->>SR: armed? copy the 138-byte TX buffer
     BR-->>SF: NSS (PA4) low
-    loop 126 bytes
+    loop 138 bytes
         MF->>BR: Transmit(byte)
         BR-->>MF: next byte of the slave's TX buffer
     end
     MF->>BR: CS0 high
-    BR->>SR: write the master's bytes into the RX buffer
+    BR->>SR: write the master's bytes into the RX buffer, NDTR = 0
     BR-->>SF: NSS high, pulse SPI3_IRQn
     SF->>SF: SPI3_IRQHandler -> real HAL_SPI_TxRxCpltCallback<br/>(swap buffers, start TIM3 late-arm)
 ```
 
-The bridge keeps three real-hardware properties. The reply is whatever the slave armed *before*
+The bridge keeps four real-hardware properties. The reply is whatever the slave armed *before*
 the exchange started. A short exchange leaves the slave's DMA part-way, and the next one carries
-on from there, which is the case the firmware's resync handles. An exchange to an unarmed slave
-returns zeros. All slave-side effects are posted into the slave machine at the master's
-timestamp.
+on from there, which is the case the firmware's resync handles. The RX stream's NDTR register
+counts the bytes still to come (the length when armed, 0 after a full exchange), which the slave's
+dead-link backstop reads. An exchange to an unarmed slave returns zeros. All slave-side effects
+are posted into the slave machine at the master's timestamp.
 
 ## The motor model (`peripherals/RobStrideMotor.cs`)
 
@@ -176,8 +183,20 @@ protocol is identical across them.
 | RS05 | ±50 | ±5.5 | 0–500 | 0–5 | 5.5 | 0.0007 |
 | RS06 | ±50 | ±36 | 0–5000 | 0–100 | 36 | 0.012 |
 
-- **Frames.** It answers exactly the frames the slave sends: Type 0 (id), 1 (MIT), 3 (enable),
-  4 (stop / clear fault), 6 (zero), 17 (read 0x3022 / 0x7005) and 18 (write run mode).
+- **Frames.** It answers exactly the frames the slave sends: Type 0 (id; the boot sweep probes
+  every id 1..252 and only the configured ones answer), 1 (MIT), 3 (enable), 4 (stop / clear
+  fault / version read), 6 (zero), 17 (read 0x3022 fault word, 0x7005 run mode, 0x7029
+  `zero_sta`) and 18 (write run mode).
+- **Measured RS00 quirk.** An RS00 acts on a plain Type-4 stop but sends no reply when it is
+  already in Reset (bench, 2026-11). That is why the firmware polls stopped motors with a
+  zero-gain Type 1. The model reproduces it, so a firmware that went back to Type-4 polling would
+  lose its RS00s here as it did on the bench.
+- **Boot-check registers.** The version read (Type 4 with `00 C4`) answers with a Type-2 frame
+  carrying `00 C4` and six version bytes. Those are the bench-read bytes for RS00 and RS02; nobody
+  has read an RS03/05/06 yet, so those models answer `FF`s and block boot until the firmware's
+  table is filled in, as the real motors would. `zero_sta` is 1, as the host tools set it on the
+  robot's motors (the manual default is 0); it also fixes the range the power-on position is
+  reported in.
 - **Decoding.** It decodes with the *vendor's* ranges, not the firmware's config. A config with
   the wrong ranges for a model therefore misbehaves here, as it would on the real motor.
 - **Rotor.** Inertia, with placeholder viscous and Coulomb friction (friction is not
@@ -187,6 +206,8 @@ protocol is identical across them.
   - `InjectFault 0..5` (undervoltage, driver, overtemperature, encoder, stall, uncalibrated).
   - `RefuseEnable`.
   - `IgnoreDisable`: ADR-007's "failed joint isolation".
+  - `ZeroSta 0` and `FirmwareVersion "<12 hex digits>"`: what the boot checks catch. They take
+    effect on the next slave reset round (`cmd RESET`) or boot.
   - `LoadTorque`, `SetPosition`, `Status`.
 
 ## Fidelity notes (each one measured)
@@ -201,36 +222,47 @@ protocol is identical across them.
 | Sim build used `-O0` | not the shipped code generation (strict-aliasing and volatile bugs hide at `-O0`) | `-O2 -fno-strict-aliasing`, as CubeIDE Debug |
 | Console sent `cycle_id = 0` | every host command was counted `late` | echo the newest telemetry `cycle_id`, as the real host does |
 | Parallel runs of one setup rewrote the same `run/<setup>/robot.resc`, and started Renode at the same moment | a Renode instance read a half-written script; separately, 2 of 12 simultaneous starts came up without `hostlink` | generated files are written to a temp file and renamed (`serve` uses its own `robot-serve.resc`); Renode starts are serialised with a file lock, and startup checks that `hostlink` exists (6 of 6 simultaneous starts then succeeded) |
+| The shim armed the slave's DMA without touching the RX stream's NDTR, which Renode keeps as a plain register | the slave's SPI dead-link backstop read a stale NDTR, took an armed link with a silent master for a stuck one and resynced every 50 ms (10 resyncs in 500 ms with the master's SPI unplugged) | the shim sets NDTR to the length when arming and the bridge lowers it when an exchange ends: 0 resyncs in the same 500 ms |
 
-Speed: ~1.6x slower than wall time while booting, ~4.5x once the SPI link runs (1 slave). A larger
-Renode time quantum buys at most ~25%, and at 2 ms it breaks the SPI timing (unarmed exchanges),
-so the default is kept.
+Speed, measured with 1 slave, 5 motors and the 500 Hz master cycle: free-running (`serve`), ~5x
+slower than wall time (22.6 s of virtual time in 112 s); stepped from Python (`jetson.py`,
+`test_sim.py`), ~8x, because every monitor round trip adds ~50–180 ms of wall time. That is why
+the tests advance one host period (5 ms) per call, not one cycle. A larger Renode time quantum
+bought at most ~25% (measured at the old 200 Hz cycle), and at 2 ms it breaks the SPI timing
+(unarmed exchanges), so the default is kept.
 
-## Testing soccer-software against it
+## Testing a host program against it
 
 `robosim.py serve` runs the robot freely and creates `/tmp/robosoccer-master`, a pseudo-terminal
-relayed to the master's host link. soccer-software opens it like the real `/dev/ttyACM*`: same
+relayed to the master's host link. A host program opens it like the real `/dev/ttyACM*`: same
 bytes, same frames, `TIOCEXCL` and termios work. While it runs you can type monitor commands
-(e.g. `mach set "slave0"; sysbus.motor1 InjectFault 2`) to inject faults.
+(e.g. `mach set "slave0"; sysbus.motor1 InjectFault 2`) to inject faults, or `stats`.
 
 ```bash
-python3 robosim.py serve --setup 1s_1m                                  # terminal 1
-~/soccer-software/build/humanoid_transport_stm32/stm32_link_probe /tmp/robosoccer-master 4000   # terminal 2
+python3 robosim.py serve --setup 1s_5m                         # terminal 1
+cd ../.. && SOCCER_SETUP=1s_5m python3 scripts/gen_motor_config.py --system   # host config for the same setup
+cd host && SOCCER_SETUP=1s_5m PYTHONPATH=. python3 apps/run_policy.py --policy listen --port /tmp/robosoccer-master
 ```
 
-Because the robot runs 3–5x slower than wall time, a host program with wall-clock deadlines
-sees telemetry at ~40–60 Hz instead of 200 Hz. The transport's exchange waits for the next
-telemetry cycle, so it paces itself to the robot. Give it generous timeouts and judge behaviour
-(handshake, discovery, arming, faults, schema check), never rates.
+Because the robot runs ~5x slower than wall time, a host sees ~100 telemetry frames per wall
+second instead of 500. Judge behaviour (link up, decoding, arming, fault reactions), never rates,
+and expect wall-clock guards to fire. Measured with `run_policy.py`: it opens the port, sees live
+telemetry and passes its cycle-rate check (measured from the master's own timestamps, so 500 Hz),
+then its stall guard (no frame for 5 master cycles = 10 ms of wall time) stops it before the first
+step. Driving a policy through `serve` needs that guard loosened.
 
-Where this fits among the test layers (ADR-007):
+soccer-software's transport (`humanoid_transport_stm32`) still speaks the previous wire format,
+with its schema-hash gate, so it cannot talk to this firmware until it is ported.
+
+Where this fits among the test layers (ADR-007, in soccer-software):
 
 | Layer | Runs | Proves | Cannot prove |
 |---|---|---|---|
-| Golden frames + `FIRMWARE_PIN` / schema hash | every commit, both repos | wire layout matches | behaviour |
-| soccer-software `FakeMaster` (pty, manual clock) | every commit | host transport logic against a *model* of the firmware | the firmware itself |
-| **this emulator** | firmware PRs, firmware-pin bumps, nightly | the *real* firmware's behaviour, end to end, with fault injection | timing, USB, electrical faults |
-| bench HIL (H1–H3) | before release | timing, USB CDC, real drives | — |
+| Wire fixture (`firmware/common/test/gen_wire_fixture.c` ⇄ `host/tests/test_wire_fixture.py`) | `python3 -m unittest discover -s host/tests` | `protocol_wire.h` and the host's ctypes mirror match byte for byte | behaviour |
+| Pure C tests (`firmware/common/test/*.c`, compiled and run by `host/tests`) | same | state machines, watchdogs, codecs as pure functions | interrupts, the HAL, how the pieces fit |
+| `host/tests/test_link.py` (fake serial port, recorded frames) | same | `MasterLink` against recorded frames | the firmware itself |
+| **this emulator** | firmware changes | the *real* firmware's behaviour, end to end, with fault injection | timing, USB, electrical faults |
+| bench HIL | before release | timing, USB CDC, real drives | — |
 
 ## Files
 
@@ -248,8 +280,8 @@ Where this fits among the test layers (ADR-007):
 ## Gotchas
 
 - **Build generates and restores headers.** `robosim.py build` regenerates
-  `motor_config.h` / `system_config.h` / `motor_config_gen.py` once per slave, then restores the
-  versions you had, so a sim build never changes what CubeIDE picks up.
+  `motor_user_config.h` / `master_config.h` / `motor_config_gen.py` once per slave, then restores
+  the versions you had, so a sim build never changes what CubeIDE picks up.
 - **Load errors show only on the monitor.** If the startup script stops (e.g. a C# compile
   error), the error goes to the monitor, not to `run/<setup>/renode.log`. Run
   `renode run/<setup>/robot.resc` to see it.

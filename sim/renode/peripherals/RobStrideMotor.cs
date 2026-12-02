@@ -6,17 +6,33 @@
 // identical on all five models: 29-bit extended id = type[28:24] | data area 2[23:8] | target[7:0],
 // 1 Mbit/s. Only the MIT scaling ranges and the physical constants differ (ModelSpec below).
 //
-// Only what the slave firmware sends is implemented (firmware/slave/.../robostride.c,
-// motor_runtime.c); anything else is logged and ignored, like a motor that does not answer:
+// Only what the slave firmware sends is implemented (firmware/common/include/motor_rs_can.h,
+// firmware/slave/.../motor_runtime.c); anything else is logged and ignored, like a motor that does
+// not answer:
 //   Type 0  get device id   -> Type 0: id = (canId << 8) | 0xFE, payload = 8-byte UID
 //   Type 1  MIT control     -> Type 2 feedback; the MIT law drives the rotor while in Run
 //   Type 3  enable          -> Type 2; Run, refused while a fault is latched (*)
-//   Type 4  stop            -> Type 2; Reset. Byte0 = 1 also clears latched faults
+//   Type 4  stop            -> Type 2; Reset. Byte0 = 1 also clears latched faults. An RS00 sends
+//                              no reply to a plain stop that finds it in Reset (**)
+//   Type 4  version read    -> Byte0 = 0, Byte1 = 0xC4: a stop whose Type-2 reply carries 00 C4 and
+//                              the 6 firmware-version bytes instead of feedback (FirmwareVersion)
 //   Type 6  set zero        -> Type 2; the shaft position becomes 0 (the MIT target too, so it holds)
-//   Type 17 read parameter  -> Type 17 (0x3022 fault word, 0x7005 run mode; others: "read failed")
+//   Type 17 read parameter  -> Type 17 (0x3022 fault word, 0x7005 run mode, 0x7029 zero_sta;
+//                              others: "read failed")
 //   Type 18 write parameter -> Type 2 (only 0x7005, the run mode, is kept)
 // (*) the manual does not say what Type 3 does with a latched fault; the firmware is written against
-//     units that refuse (see can_clear_fault in robostride.c), so this model refuses.
+//     units that refuse (a fault clears only through the Type-4 Byte0 = 1 of a slave reset), so this
+//     model refuses.
+// (**) bench, 2026-11 (firmware commit 46c61c4): all three RS00s answered a zero-gain Type 1 1:1 at
+//     200 Hz while disabled but never a plain Type 4; they still acted on it (stopped). A stop
+//     reaching an RS00 in Run, and the fault-clear variant, were not observed: the model answers
+//     those as the manual says.
+//
+// zero_sta (0x7029) picks the range the power-on position is reported in: 1 = [-pi, pi), 0 = [0, 2pi)
+// (manual, default 0). The robot's motors are set to 1 with the host tools, so the model powers up
+// with 1; `ZeroSta 0` gives a factory-fresh unit (applied at the next power-on, like the real one).
+// FirmwareVersion defaults to the bytes read from bench motors (2026-11-22) for RS00 and RS02. Nobody
+// has read an RS03/RS05/RS06 yet; those get FF bytes, which match no firmware table entry.
 //
 // Rotor: J dw/dt = tau - b w - Fc sign(w) + LoadTorque, with tau = kp (p_des - p) + kd (v_des - v)
 // + t_ff clamped to the model's peak torque while in Run with run_mode 0 (MIT), else 0. J is the
@@ -34,7 +50,7 @@
 //
 // Monitor hooks: Present (false = unplugged), RefuseEnable, IgnoreDisable (ADR-007 "failed joint
 // isolation": acknowledges a stop but keeps driving), InjectFault, ClearFaults, LoadTorque,
-// SetPosition, Status. Trace = true records every frame to and from this motor (candump-style,
+// SetPosition, ZeroSta, FirmwareVersion (hex string), Status. Trace = true records every frame to and from this motor (candump-style,
 // with virtual time); TakeTrace returns and clears the record (jetson.py `can on`).
 using System;
 using System.Collections.Generic;
@@ -65,6 +81,8 @@ namespace Antmicro.Renode.Peripherals.CAN
             this.initialPosition = initialPosition;
             ReplyLatencyUs = replyLatencyUs;
             Present = true;
+            ZeroSta = 1;
+            firmwareVersion = (byte[])spec.FirmwareVersion.Clone();
             Reset();
         }
 
@@ -84,6 +102,19 @@ namespace Antmicro.Renode.Peripherals.CAN
         public uint FaultBits { get { return faultBits; } }
         public uint FramesHandled { get; private set; }
         public bool Trace { get; set; }
+        public uint ZeroSta { get; set; }          // register 0x7029; takes effect at power-on
+
+        // The 6 bytes after 00 C4 in the version-read reply, as hex ("560002032407").
+        public string FirmwareVersion
+        {
+            get { return BitConverter.ToString(firmwareVersion).Replace("-", ""); }
+            set
+            {
+                var hex = value.Replace(" ", "");
+                if(hex.Length != 12) throw new ArgumentException("FirmwareVersion: 6 bytes as 12 hex digits");
+                for(var i = 0; i < 6; i++) firmwareVersion[i] = Convert.ToByte(hex.Substring(2 * i, 2), 16);
+            }
+        }
 
         public string TakeTrace()
         {
@@ -102,9 +133,9 @@ namespace Antmicro.Renode.Peripherals.CAN
                 Advance();
                 return string.Format(System.Globalization.CultureInfo.InvariantCulture,
                     "id={0} model={1} mode={2} run_mode={3} pos={4:+0.0000;-0.0000;+0.0000} vel={5:+0.000;-0.000;+0.000} " +
-                    "tau={6:+0.000;-0.000;+0.000} faults=0x{7:X2} word=0x{8:X8} frames={9} present={10}",
+                    "tau={6:+0.000;-0.000;+0.000} faults=0x{7:X2} word=0x{8:X8} frames={9} present={10} zero_sta={11} fw={12}",
                     canId, spec.Name, mode == 0 ? "Reset" : mode == 2 ? "Run" : mode.ToString(), runMode,
-                    pos, vel, tau, faultBits, faultWord, FramesHandled, Present ? 1 : 0);
+                    pos, vel, tau, faultBits, faultWord, FramesHandled, Present ? 1 : 0, ZeroSta, BitConverter.ToString(firmwareVersion));
             }
         }
 
@@ -132,7 +163,10 @@ namespace Antmicro.Renode.Peripherals.CAN
             lock(sync)
             {
                 hostId = 0xFD; mode = 0; runMode = 0; faultBits = 0; faultWord = 0;
-                pos = initialPosition; vel = 0; tau = 0;
+                // Power-on: the single-turn encoder angle, reported in the zero_sta range.
+                var turn = 2 * Math.PI;
+                pos = initialPosition - turn * Math.Floor((initialPosition + (ZeroSta == 1 ? Math.PI : 0)) / turn);
+                vel = 0; tau = 0;
                 pDes = 0; vDes = 0; kp = 0; kd = 0; tff = 0;
                 lastNs = NowNs();
                 FramesHandled = 0;
@@ -192,10 +226,23 @@ namespace Antmicro.Renode.Peripherals.CAN
                         Send(Feedback());
                         break;
                     case 4:
+                    {
+                        var wasReset = mode == 0;
                         if(!IgnoreDisable) { mode = 0; tau = 0; }
                         if(d[0] == 1) { faultBits = 0; faultWord = 0; }
-                        Send(Feedback());
+                        if(d[0] == 0 && d[1] == 0xC4)
+                        {
+                            var data = new byte[8];
+                            data[1] = 0xC4;
+                            Array.Copy(firmwareVersion, 0, data, 2, 6);
+                            Send(Frame(2, StatusField(), hostId, data), "version reply");
+                        }
+                        else if(!(spec.Name == "RS00" && d[0] == 0 && wasReset))
+                        {
+                            Send(Feedback());
+                        }
                         break;
+                    }
                     case 6:
                         if(d[0] == 1) { pos = 0; pDes = 0; }
                         Send(Feedback());
@@ -203,8 +250,8 @@ namespace Antmicro.Renode.Peripherals.CAN
                     case 17:
                     {
                         var index = d[0] | d[1] << 8;
-                        var known = index == 0x3022 || index == 0x7005;
-                        var value = index == 0x3022 ? faultWord : index == 0x7005 ? runMode : 0u;
+                        var known = index == 0x3022 || index == 0x7005 || index == 0x7029;
+                        var value = index == 0x3022 ? faultWord : index == 0x7005 ? runMode : index == 0x7029 ? ZeroSta : 0u;
                         var data = new byte[8];
                         data[0] = d[0]; data[1] = d[1];
                         data[4] = (byte)value; data[5] = (byte)(value >> 8); data[6] = (byte)(value >> 16); data[7] = (byte)(value >> 24);
@@ -271,8 +318,14 @@ namespace Antmicro.Renode.Peripherals.CAN
             Put(data, 2, ToUint(vel, -spec.VMax, spec.VMax));
             Put(data, 4, ToUint(tau, -spec.TMax, spec.TMax));
             Put(data, 6, 300);                                         // 30.0 C
-            var field = (ushort)(canId | (faultBits & 0x3Fu) << 8 | (uint)(mode & 3) << 14);
-            return Frame(2, field, hostId, data);
+            return Frame(2, StatusField(), hostId, data);
+        }
+
+        // Type-2 status word (ext-id bits 23:8): id, fault bits, mode. The version-read reply carries
+        // it too (the manual does not say; the firmware reads only the id from it).
+        private ushort StatusField()
+        {
+            return (ushort)(canId | (faultBits & 0x3Fu) << 8 | (uint)(mode & 3) << 14);
         }
 
         private byte[] Uid()   // the manual gives no byte order; "EMU" + model digits + id, for logs
@@ -285,7 +338,7 @@ namespace Antmicro.Renode.Peripherals.CAN
             return new CANMessageFrame(((uint)(type & 0x1F) << 24) | ((uint)dataField << 8) | (target & 0xFF), data, true);
         }
 
-        private void Send(CANMessageFrame frame)
+        private void Send(CANMessageFrame frame, string note = null)
         {
             var now = NowNs();
             long done;
@@ -299,21 +352,26 @@ namespace Antmicro.Renode.Peripherals.CAN
             }
             machine.ScheduleAction(TimeInterval.FromMicroseconds((ulong)((done - now) / 1000)), _ =>
             {
-                if(Trace) Record("<", frame);
+                if(Trace) Record("<", frame, note);
                 var handler = FrameSent;
                 if(handler != null) handler(frame);
             });
         }
 
         // One line per frame: virtual time (s), direction (> to the motor, < from it), type, raw id,
-        // data, and a decoded summary for MIT commands (Type 1) and feedback (Type 2).
-        private void Record(string dir, CANMessageFrame f)
+        // data, and a decoded summary for MIT commands (Type 1) and feedback (Type 2). `note` replaces
+        // the summary where the frame alone is ambiguous (a version reply looks like feedback).
+        private void Record(string dir, CANMessageFrame f, string note = null)
         {
             var type = (int)((f.Id >> 24) & 0x1F);
             var field = (int)((f.Id >> 8) & 0xFFFF);
             var d = f.Data;
             var what = "";
-            if(type == 1)
+            if(note != null)
+            {
+                what = note;
+            }
+            else if(type == 1)
             {
                 what = string.Format(System.Globalization.CultureInfo.InvariantCulture, "MIT p={0:+0.000;-0.000;+0.000} v={1:+0.00;-0.00;+0.00} kp={2:0.0} kd={3:0.00} t_ff={4:+0.00;-0.00;+0.00}",
                     FromUint(d[0] << 8 | d[1], -PMax, PMax), FromUint(d[2] << 8 | d[3], -spec.VMax, spec.VMax),
@@ -332,6 +390,7 @@ namespace Antmicro.Renode.Peripherals.CAN
                 string n;
                 what = names.TryGetValue(type, out n) ? n : "";
                 if(type == 4 && d[0] == 1) what = "stop + clear fault";
+                if(type == 4 && d[0] == 0 && d[1] == 0xC4) what = "stop + version read";
                 if(type == 17 || type == 18) what += string.Format(" 0x{0:X4}", d[0] | d[1] << 8);
             }
             var line = string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0,11:0.000000} id{1,-3} {2} T{3,-2} {4:X8} {5}  {6}",
@@ -361,15 +420,20 @@ namespace Antmicro.Renode.Peripherals.CAN
             public double VMax, TMax, KpMax, KdMax;   // MIT scaling ranges: manual s4.1.2 / s4.4
             public double PeakTorque;                 // N*m, spec sheet
             public double Inertia;                    // kg*m^2, output-side equivalent, spec sheet
+            public byte[] FirmwareVersion;            // version-read reply bytes 2..7 (header comment)
         }
+
+        private static readonly byte[] NotRead = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
         private static readonly Dictionary<string, ModelSpec> Models = new Dictionary<string, ModelSpec>
         {
-            { "RS00", new ModelSpec { Name = "RS00", VMax = 33, TMax = 14,  KpMax = 500,  KdMax = 5,   PeakTorque = 14,  Inertia = 0.001 } },
-            { "RS02", new ModelSpec { Name = "RS02", VMax = 44, TMax = 17,  KpMax = 500,  KdMax = 5,   PeakTorque = 17,  Inertia = 0.0042 } },
-            { "RS03", new ModelSpec { Name = "RS03", VMax = 20, TMax = 60,  KpMax = 5000, KdMax = 100, PeakTorque = 60,  Inertia = 0.02 } },
-            { "RS05", new ModelSpec { Name = "RS05", VMax = 50, TMax = 5.5, KpMax = 500,  KdMax = 5,   PeakTorque = 5.5, Inertia = 0.0007 } },
-            { "RS06", new ModelSpec { Name = "RS06", VMax = 50, TMax = 36,  KpMax = 5000, KdMax = 100, PeakTorque = 36,  Inertia = 0.012 } },
+            { "RS00", new ModelSpec { Name = "RS00", VMax = 33, TMax = 14,  KpMax = 500,  KdMax = 5,   PeakTorque = 14,  Inertia = 0.001,
+                                      FirmwareVersion = new byte[] { 0x56, 0x00, 0x00, 0x03, 0x24, 0x07 } } },
+            { "RS02", new ModelSpec { Name = "RS02", VMax = 44, TMax = 17,  KpMax = 500,  KdMax = 5,   PeakTorque = 17,  Inertia = 0.0042,
+                                      FirmwareVersion = new byte[] { 0x56, 0x00, 0x02, 0x03, 0x24, 0x07 } } },
+            { "RS03", new ModelSpec { Name = "RS03", VMax = 20, TMax = 60,  KpMax = 5000, KdMax = 100, PeakTorque = 60,  Inertia = 0.02,   FirmwareVersion = NotRead } },
+            { "RS05", new ModelSpec { Name = "RS05", VMax = 50, TMax = 5.5, KpMax = 500,  KdMax = 5,   PeakTorque = 5.5, Inertia = 0.0007, FirmwareVersion = NotRead } },
+            { "RS06", new ModelSpec { Name = "RS06", VMax = 50, TMax = 36,  KpMax = 5000, KdMax = 100, PeakTorque = 36,  Inertia = 0.012,  FirmwareVersion = NotRead } },
         };
 
         // Type-2 fault bit -> 0x3022 fault-word bit. The manual documents both sets but no mapping;
@@ -389,6 +453,7 @@ namespace Antmicro.Renode.Peripherals.CAN
         private readonly double inertia, viscous, coulomb, initialPosition;
         private readonly object sync = new object();
         private readonly List<string> trace = new List<string>();
+        private readonly byte[] firmwareVersion;
         private byte hostId, runMode;
         private int mode;
         private uint faultBits, faultWord;

@@ -14,7 +14,7 @@ run/<setup>/ and build/<setup>/ (both gitignored).
 
 As a library (jetson.py, test_sim.py):
 
-    with Robot("1s_1m") as robot:         # builds nothing; run `build` first
+    with Robot("1s_5m") as robot:         # builds nothing; run `build` first
         robot.run_ms(5)                    # advance virtual time (frozen otherwise)
         robot.send(frame_bytes)            # to the master's host link, at this virtual instant
         robot.take()                       # bytes the master sent since the last take()
@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
-import glob
 import os
 import re
 import shutil
@@ -45,10 +44,11 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 CONFIGS = os.path.join(REPO, "configs")
 GEN_SCRIPT = os.path.join(REPO, "scripts", "gen_motor_config.py")
 GENERATED = [  # per-bench generated files the build rewrites; restored afterwards
-    os.path.join(REPO, "firmware", "common", "include", "motor_config.h"),
-    os.path.join(REPO, "firmware", "common", "include", "system_config.h"),
+    os.path.join(REPO, "firmware", "common", "include", "motor_user_config.h"),
+    os.path.join(REPO, "firmware", "common", "include", "master_config.h"),
     os.path.join(REPO, "host", "master_link", "motor_config_gen.py"),
 ]
+TIMING_H = os.path.join(REPO, "firmware", "common", "include", "timing_config.h")
 CS_PINS = [9, 8, 7, 6]          # master PC9..PC6 = SLAVE_CS_0..3 (firmware/master/Core/Inc/main.h)
 MOTOR_WINDOW = 0x7F000000       # unused address range where motors are registered (see RobStrideMotor.cs)
 MODELS = ("RS00", "RS02", "RS03", "RS05", "RS06")
@@ -58,15 +58,17 @@ _ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\xff[\xfb-\xfe].|\xff\xfa.*?\xff\xf
 # ── the robot as the setup describes it ──────────────────────────────────────────────────────────
 @dataclass
 class Motor:
-    idx: int            # index within its chain (= position in the firmware's motor table)
+    idx: int            # index within its slave (= position in the firmware's motor table)
     can_id: int
     model: str
     joint: str
+    kp: float           # user.default_kp / default_kd: the gains a host sends with a hold
+    kd: float
 
 
 @dataclass
 class Slave:
-    index: int          # = chain id = which master chip select (0..3)
+    index: int          # = slave index on the wire = which master chip select (0..3)
     name: str           # "slave0" ...: the config section and the Renode machine name
     motors: list = field(default_factory=list)
 
@@ -85,26 +87,31 @@ def active_setup(explicit: str | None = None) -> str:
 
 
 def topology(setup: str) -> list[Slave]:
-    """Slaves and motors of a setup: configs/<setup>/firmware_config.yaml, else legacy slaveN.yaml."""
-    artifact = os.path.join(CONFIGS, setup, "firmware_config.yaml")
-    if os.path.isfile(artifact):
-        sections = yaml.safe_load(open(artifact))["slaves"]
-    else:
-        files = sorted(glob.glob(os.path.join(CONFIGS, setup, "slave*.yaml")))
-        if not files:
-            sys.exit(f"configs/{setup}/ has neither firmware_config.yaml nor slave*.yaml")
-        sections = [yaml.safe_load(open(f)) for f in files]
+    """Slaves and motors of a setup, from configs/<setup>/firmware_config.yaml (schema v2: a motor's
+    slave and index are its position in the file, as scripts/gen_motor_config.py reads them)."""
+    path = os.path.join(CONFIGS, setup, "firmware_config.yaml")
+    if not os.path.isfile(path):
+        sys.exit(f"configs/{setup}/firmware_config.yaml is missing")
     slaves = []
-    for i, sec in enumerate(sections):
-        motors = [Motor(m["idx"], m["can_id"], m["model"], m.get("joint_name", f"motor{m['idx']}"))
-                  for m in sec["motors"]]
-        for m in motors:
-            if m.model not in MODELS:
-                sys.exit(f"{sec['slave']}: motor can_id {m.can_id} is a {m.model}; the emulator models {', '.join(MODELS)}")
-        slaves.append(Slave(i, sec["slave"], sorted(motors, key=lambda m: m.idx)))
+    for i, sec in enumerate(yaml.safe_load(open(path))["slaves"]):
+        motors = []
+        for k, m in enumerate(sec["motors"]):
+            ident, user = m["identity"], m["user"]
+            if ident["model"] not in MODELS:
+                sys.exit(f"{sec['slave']}: motor can_id {ident['can_id']} is a {ident['model']}; "
+                         f"the emulator models {', '.join(MODELS)}")
+            motors.append(Motor(k, ident["can_id"], ident["model"], ident.get("joint_name", f"motor{k}"),
+                                user["default_kp"], user["default_kd"]))
+        slaves.append(Slave(i, sec["slave"], motors))
     if not 1 <= len(slaves) <= len(CS_PINS):
         sys.exit(f"setup {setup}: {len(slaves)} slaves; the master has {len(CS_PINS)} chip selects")
     return slaves
+
+
+def rates() -> dict:
+    """MASTER_POLL_HZ, HOST_CMD_HZ, ...: hand-written firmware constants in timing_config.h."""
+    text = open(TIMING_H).read()
+    return {k: int(v) for k, v in re.findall(r"^#define\s+(\w+_HZ)\s+(\d+)u?\b", text, re.MULTILINE)}
 
 
 # ── build ─────────────────────────────────────────────────────────────────────────────────────────
@@ -158,7 +165,7 @@ def write_run_files(setup: str, hostlink: str = "buffer", tcp_port: int = 3456) 
 
     for s in slaves:
         lines = [f"// {banner.replace(chr(10), chr(10) + '// ')}", "//",
-                 f"// {s.name}: chain {s.index}. The slave MCU plus the RobStride motors on its CAN bus.",
+                 f"// {s.name}: slave {s.index}. The slave MCU plus the RobStride motors on its CAN bus.",
                  f'using "{p("platforms", "slave.repl")}"', ""]
         for k, m in enumerate(s.motors):
             lines += [f"// {m.joint}: motor index {m.idx}",
@@ -188,7 +195,7 @@ def write_run_files(setup: str, hostlink: str = "buffer", tcp_port: int = 3456) 
          f"include @{p('peripherals', 'CortexMDwt.cs')}", ""]
     for s in slaves:
         names = ", ".join(f"{m.model} id {m.can_id}" for m in s.motors)
-        r += [f"# ── {s.name} (chain {s.index}; CAN bus can_{s.name}: {names}) " + "─" * 10,
+        r += [f"# ── {s.name} (slave {s.index}; CAN bus can_{s.name}: {names}) " + "─" * 10,
               f'mach create "{s.name}"',
               f"machine LoadPlatformDescription @{os.path.join(run_dir, s.name + '.repl')}",
               f"sysbus LoadELF @{os.path.join(build_dir, s.name + '.elf')}",
@@ -452,7 +459,7 @@ def serve(setup: str | None, pty_link: str, tcp_port: int) -> None:
     relay = threading.Thread(target=_pty_relay, args=(tcp_port, pty_link, stop, stats), daemon=True)
     relay.start()
     robot.start()
-    print(f"robot {robot.setup} running (virtual time, typically 3-5x slower than wall time)\n"
+    print(f"robot {robot.setup} running (virtual time, ~5x slower than wall time)\n"
           f"  host link: serial device {pty_link}  (also raw TCP 127.0.0.1:{tcp_port})\n"
           f"  log:       {robot.log_path}\n"
           "Type Renode monitor commands (e.g. `mach set \"slave0\"; sysbus.motor1 InjectFault 2`),\n"
@@ -467,8 +474,10 @@ def serve(setup: str | None, pty_link: str, tcp_port: int) -> None:
             if line in ("quit", "exit"):
                 break
             if line == "stats":
-                vt = robot.on("master", "machine LocalTimeSource ElapsedVirtualTime")
-                print(f"  wall {time.time() - t0:.1f} s, virtual {vt.strip()}, bytes to host {stats['to_host']}, "
+                info = robot.monitor("emulation GetTimeSourceInfo")   # "Elapsed Virtual Time: hh:mm:ss.f"
+                vt = next((ln.split(":", 1)[1].strip() for ln in info.splitlines()
+                           if ln.startswith("Elapsed Virtual Time")), "?")
+                print(f"  wall {time.time() - t0:.1f} s, virtual {vt}, bytes to host {stats['to_host']}, "
                       f"to master {stats['to_master']}, dropped (pty not read) {stats['dropped']}")
             elif line:
                 try:

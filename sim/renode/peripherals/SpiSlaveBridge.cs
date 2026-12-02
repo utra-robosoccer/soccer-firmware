@@ -17,6 +17,8 @@
 //   * the slave answers with whatever TX buffer it had armed BEFORE the exchange began;
 //   * bytes are consumed progressively, so a short exchange leaves the slave's DMA part-way (the
 //     misalignment the firmware's resync logic exists for), and the next exchange continues there;
+//   * the RX stream's NDTR shows the bytes still to come after each exchange (0 when complete); the
+//     firmware's dead-link backstop reads it (sim_spi_ndtr in the shim points at the register);
 //   * an exchange while the slave has nothing armed returns 0x00 and is lost to the slave.
 // Not modelled: byte-level timing, SPI overrun/underrun, MISO contention.
 using System;
@@ -146,6 +148,7 @@ namespace Antmicro.Renode.Peripherals.SPI
             var chunk = e.RxBuf.ToArray();
             var addr = e.Rxp + (ulong)e.RxStart;
             var complete = e.Consumed >= e.TxSnap.Length;
+            var remaining = (uint)(e.TxSnap.Length - e.Consumed);
             if(complete)
             {
                 e.Completed++;
@@ -160,7 +163,10 @@ namespace Antmicro.Renode.Peripherals.SPI
             }
             Post(e, _ =>
             {
-                if(chunk.Length > 0) e.Machine.SystemBus.WriteBytes(chunk, addr, true);
+                var bus = e.Machine.SystemBus;
+                if(chunk.Length > 0) bus.WriteBytes(chunk, addr, true);
+                var ndtr = bus.ReadDoubleWord(e.NdtrPtrAddr);
+                if(ndtr != 0) bus.WriteDoubleWord(ndtr, remaining);
                 SetNss(e, true);
                 if(complete)
                 {
@@ -191,6 +197,7 @@ namespace Antmicro.Renode.Peripherals.SPI
                 e.RxpAddr = Symbol(e, "sim_spi_rxp");
                 e.LenAddr = Symbol(e, "sim_spi_len");
                 e.ArmCountAddr = Symbol(e, "sim_spi_arm_count");
+                e.NdtrPtrAddr = Symbol(e, "sim_spi_ndtr");
                 return true;
             }
             catch(KeyNotFoundException ex)
@@ -235,7 +242,7 @@ namespace Antmicro.Renode.Peripherals.SPI
             }
             public readonly string Name;
             public IMachine Machine;
-            public ulong ArmedAddr, TxpAddr, RxpAddr, LenAddr, ArmCountAddr, Rxp;
+            public ulong ArmedAddr, TxpAddr, RxpAddr, LenAddr, ArmCountAddr, NdtrPtrAddr, Rxp;
             public bool CsHigh, ArmedAtStart, Present;
             public int Consumed, RxStart;
             public uint SnapGen;

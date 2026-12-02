@@ -4,7 +4,8 @@
 // Why the overrides: the stock stm32f4.repl clocks every timer at 10 MHz and SysTick at 72 MHz.
 // SystemClock_Config() in firmware/slave/slave_general/Core/Src/main.c sets SYSCLK = HSE 8 MHz / M 4 * N 84 / P 2
 // = 84 MHz, APB1 = SYSCLK/2 (timer kernel x2 = 84 MHz) and APB2 = SYSCLK/1, so every timer and
-// SysTick run at 84 MHz. Without this the 5 ms TIM2/TIM3 periods and HAL_GetTick() run at the
+// SysTick run at 84 MHz. Without this the TIM2 µs clock (us_clock.c, PSC from the 84 MHz kernel clock),
+// the TIM3 TX-arm deadline and HAL_GetTick() run at the
 // wrong rate. (An entry that repeats an existing name with no type updates that peripheral.)
 
 using "platforms/cpus/stm32f4.repl"
@@ -65,7 +66,7 @@ timer13:
 timer14:
     frequency: 84000000
 
-// The slave reads DWT->CYCCNT as its microsecond timebase (main-loop service gating); the stock
+// The slave reads DWT->CYCCNT for its main-loop service gating (slave_service.h); the stock
 // platform has no DWT. This is peripherals/CortexMDwt.cs, which derives CYCCNT from virtual time.
 // Renode 1.17 does ship a Miscellaneous.DWT, but with it this firmware ran ~6x slower (measured:
 // 6.3 s vs 1.1 s of wall time per 250 ms of virtual time), because the slave's main loop reads

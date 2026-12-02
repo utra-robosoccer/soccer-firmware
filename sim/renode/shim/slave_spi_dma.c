@@ -11,6 +11,11 @@
  * machine's RAM, and when CS rises it writes the master's bytes into the armed RX buffer and
  * raises SIM_SPI_IRQn, whose handler below runs the real HAL_SPI_TxRxCpltCallback.
  *
+ * The RX stream's NDTR register (bytes still to come) is kept as on hardware: set to the length here,
+ * as the HAL's DMA_SetConfig does, and lowered by the bridge when an exchange ends (0 when complete).
+ * The firmware reads it: its SPI dead-link backstop (main.c) treats "armed and NDTR == length" as a
+ * cleanly armed link and leaves it alone.
+ *
  * NOT modelled: the DMA engine, byte-level SPI timing, SPI overrun/underrun. (Partial transfers ARE
  * modelled by the bridge: a short exchange leaves the "DMA" part-way.)
  */
@@ -28,6 +33,7 @@ uint8_t * volatile sim_spi_rxp = 0;     /* armed RX buffer (where the master's b
 volatile uint16_t sim_spi_len = 0;
 volatile uint32_t sim_spi_arm_count = 0;
 volatile uint32_t sim_spi_done_count = 0;
+volatile uint32_t * volatile sim_spi_ndtr = 0;   /* the RX stream's NDTR register */
 
 HAL_StatusTypeDef HAL_SPI_TransmitReceive_DMA(SPI_HandleTypeDef *hspi, const uint8_t *pTxData,
                                               uint8_t *pRxData, uint16_t Size)
@@ -39,6 +45,10 @@ HAL_StatusTypeDef HAL_SPI_TransmitReceive_DMA(SPI_HandleTypeDef *hspi, const uin
         HAL_NVIC_EnableIRQ(SIM_SPI_IRQn);
     }
     hspi->State = HAL_SPI_STATE_BUSY_TX_RX;
+    if (hspi->hdmarx != NULL) {
+        hspi->hdmarx->Instance->NDTR = Size;
+        sim_spi_ndtr = &hspi->hdmarx->Instance->NDTR;
+    }
     sim_spi_txp = (uint8_t *)pTxData;
     sim_spi_rxp = pRxData;
     sim_spi_len = Size;

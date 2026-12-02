@@ -4,7 +4,7 @@
 // Why the overrides: the stock stm32f4.repl clocks every timer at 10 MHz and SysTick at 72 MHz.
 // SystemClock_Config() in firmware/master/Core/Src/main.c sets SYSCLK = HSE 8 MHz / M 4 * N 72 / P 2
 // = 72 MHz, APB1 = SYSCLK/2 (timer kernel x2 = 72 MHz) and APB2 = SYSCLK/1, so every timer and
-// SysTick run at 72 MHz. Without this the 5 ms TIM2/TIM3 periods and HAL_GetTick() run at the
+// SysTick run at 72 MHz. Without this the TIM2 cycle tick (MASTER_POLL_HZ) and HAL_GetTick() run at the
 // wrong rate. (An entry that repeats an existing name with no type updates that peripheral.)
 
 using "platforms/cpus/stm32f4.repl"
@@ -23,7 +23,7 @@ nvic:
 // turns off the UART model's baud-rate pacing, so a host frame lands at once, as a USB packet does.
 // Two measured reasons not to pace:
 //  * the model derives baud from BRR assuming an 8 MHz clock: 500 kbaud here, so a 270-byte command
-//    took 5.4 ms, longer than a 5 ms host period, and commands queued up;
+//    took 5.4 ms, longer than the 5 ms host period (HOST_CMD_HZ 200), and commands queued up;
 //  * Renode 1.17's paced receiver (STM32_UART.cs, added 2026-08) fills its RX queue from a clock
 //    entry that can run on the time-source thread while the CPU thread reads USART_DR, and the queue
 //    is unsynchronised. In ~1 of 6 ten-second runs at a 200 Hz host rate it corrupted, and the master
